@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: music-env
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      initContainers:
+        - name: load-rdb
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              echo "Copying RDB file..."
+              ls -l /rdb
+              cp /rdb/data.rdb /data/data.rdb
+              echo "Copy complete"
+          volumeMounts:
+            - name: redis-rdb
+              mountPath: /rdb
+            - name: redis-data
+              mountPath: /data
+
+      containers:
+        - name: redis
+          image: redis:7.2
+          ports:
+            - containerPort: 6379
+          env:
+            - name: PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-auth
+                  key: PASSWORD
+          command:
+            - sh
+            - -c
+            - |
+              exec redis-server \
+              --requirepass "$PASSWORD" \
+              --dir /data \
+              --dbfilename data.rdb \
+              --appendonly no
+          volumeMounts:
+            - name: redis-data
+              mountPath: /data
+
+      volumes:
+        - name: redis-rdb
+          configMap:
+            name: redis-rdb
+
+  volumeClaimTemplates:
+    - metadata:
+        name: redis-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi

@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: music-env
+  namespace: music-env
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: music-env
+  template:
+    metadata:
+      labels:
+        app: music-env
+    spec:
+      containers:
+        - name: music-env
+          image: music-env:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-auth
+                  key: PASSWORD
+          args:
+            - "redis.music-env.svc.cluster.local:6379"
+          ports:
+            - containerPort: 9090
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "300m"
+              memory: "256Mi"
+          # livenessProbe:
+          #   httpGet:
+          #     path: /api/v1/music-albums?key=100
+          #     port: 9090
+          #   initialDelaySeconds: 10
+          #   periodSeconds: 20
+          # readinessProbe:
+          #   httpGet:
+          #     path: /api/v1/music-albums?key=100
+          #     port: 9090
+          #   initialDelaySeconds: 5
+          #   periodSeconds: 10

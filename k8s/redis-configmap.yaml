@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-rdb
+  namespace: music-env
+binaryData:
+  data.rdb: ""   
+
+
