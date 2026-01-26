@@ -158,7 +158,6 @@ Add line:
 ```bash
 curl -k "https://music.local/api/v1/music-albums?key=100"
 ```
-![Music Albums API Response](https://github.com/user-attachments/assets/65153653-59fc-4faa-a737-9531c11887e1)
 
 Expected output:
 
