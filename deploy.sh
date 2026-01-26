@@ -4,130 +4,138 @@ set -e
 NAMESPACE="music-env"
 APP_IMAGE="music-env:latest"
 HOSTNAME="music.local"
-
-PROJECT_DIR="$(pwd)"
 RUN_AS_USER="ubuntu"
-UBUNTU_KUBECONFIG="/home/ubuntu/.kube/config"
 
 echo "=============================="
-echo "✅ FULL DEPLOY SCRIPT (Working + Hosts Auto Setup)"
+echo "✅ FULL DEPLOY SCRIPT (End-to-End Working)"
 echo "=============================="
 
-# ------------------------------------------------------
-# If script is run as ROOT:
-# - point kubectl to ubuntu kubeconfig (so root kubectl works)
-# - fix ownership
-# - re-run as ubuntu for minikube docker driver safety
-# ------------------------------------------------------
+# -------------------------------
+# 0) If ROOT -> re-run as ubuntu
+# -------------------------------
 if [ "$(id -u)" -eq 0 ]; then
-  echo "❌ You are running this script as ROOT."
+  echo "❌ Running as ROOT. Switching to $RUN_AS_USER..."
 
-  if [ -f "$UBUNTU_KUBECONFIG" ]; then
-    echo "✅ Setting KUBECONFIG for root to use Minikube cluster..."
-    export KUBECONFIG="$UBUNTU_KUBECONFIG"
-    echo "export KUBECONFIG=$UBUNTU_KUBECONFIG" >> /root/.bashrc || true
-  fi
-
-  echo "✅ Fixing ownership of project folder..."
-  chown -R $RUN_AS_USER:$RUN_AS_USER "$PROJECT_DIR" || true
-
-  echo "✅ Re-running as user: $RUN_AS_USER"
-  exec sudo -u "$RUN_AS_USER" -H bash -c "cd '$PROJECT_DIR' && bash deploy.sh"
-fi
-
-# -------------------------------
-# Dependency check
-# -------------------------------
-echo "✅ Checking dependencies..."
-for cmd in kubectl minikube openssl docker; do
-  if ! command -v $cmd >/dev/null 2>&1; then
-    echo "❌ Missing dependency: $cmd"
+  if id "$RUN_AS_USER" >/dev/null 2>&1; then
+    chown -R $RUN_AS_USER:$RUN_AS_USER "$(pwd)" || true
+    exec sudo -u "$RUN_AS_USER" -H bash -c "cd '$(pwd)' && bash deploy.sh"
+  else
+    echo "❌ User '$RUN_AS_USER' not found."
     exit 1
   fi
-done
-
-# -------------------------------
-# Docker permission check
-# -------------------------------
-echo "✅ Checking Docker permission..."
-if ! docker ps >/dev/null 2>&1; then
-  echo "❌ Docker permission issue detected."
-  echo "✅ Fixing docker access for current user..."
-  sudo usermod -aG docker $USER || true
-  echo "⚠️ Run: newgrp docker OR logout-login then rerun script"
 fi
 
 # -------------------------------
-# Start Minikube
+# 1) Install base packages
 # -------------------------------
-echo "✅ Starting minikube..."
+echo "✅ Installing base dependencies..."
+sudo apt update -y
+sudo apt install -y curl wget apt-transport-https ca-certificates gnupg lsb-release conntrack openssl
+
+# -------------------------------
+# 2) Install Docker
+# -------------------------------
+if ! command -v docker >/dev/null 2>&1; then
+  echo "✅ Installing Docker..."
+  sudo apt install -y docker.io
+  sudo systemctl enable docker
+  sudo systemctl start docker
+else
+  echo "✅ Docker already installed."
+fi
+
+# -------------------------------
+# 3) Docker permission fix
+# -------------------------------
+echo "✅ Fixing Docker permission for current user..."
+sudo usermod -aG docker $USER || true
+
+echo "✅ Reloading docker group in current session..."
+# this will open a subshell with docker group active
+newgrp docker <<EOF
+
+echo "✅ Docker access test..."
+docker ps >/dev/null 2>&1 || (echo "❌ Docker still not accessible. Logout/Login then run again." && exit 1)
+
+# -------------------------------
+# 4) Install kubectl
+# -------------------------------
+if ! command -v kubectl >/dev/null 2>&1; then
+  echo "✅ Installing kubectl..."
+  curl -LO "https://dl.k8s.io/release/\$(curl -Ls https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+  sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+  rm -f kubectl
+else
+  echo "✅ kubectl already installed."
+fi
+
+# -------------------------------
+# 5) Install Minikube
+# -------------------------------
+if ! command -v minikube >/dev/null 2>&1; then
+  echo "✅ Installing Minikube..."
+  curl -LO https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64
+  sudo install minikube-linux-amd64 /usr/local/bin/minikube
+  rm -f minikube-linux-amd64
+else
+  echo "✅ Minikube already installed."
+fi
+
+echo "✅ Versions:"
+docker --version || true
+kubectl version --client || true
+minikube version || true
+
+# -------------------------------
+# 6) Start Minikube
+# -------------------------------
+echo "✅ Starting Minikube..."
 minikube start --driver=docker
 
-# -------------------------------
-# Ensure kubectl context is minikube
-# -------------------------------
-echo "✅ Setting kubectl context to minikube..."
 kubectl config use-context minikube >/dev/null 2>&1 || true
-
-echo "✅ Cluster nodes:"
 kubectl get nodes
 
 # -------------------------------
-# Enable ingress
+# 7) Enable ingress
 # -------------------------------
 echo "✅ Enabling ingress..."
 minikube addons enable ingress
 
+# Wait ingress controller
+echo "✅ Waiting for ingress controller..."
+kubectl -n ingress-nginx rollout status deploy/ingress-nginx-controller --timeout=240s || true
+
 # -------------------------------
-# Create namespace
+# 8) Deploy namespace + redis + app
 # -------------------------------
 echo "✅ Creating namespace..."
 kubectl apply -f k8s/namespace.yaml
 
-# -------------------------------
-# Create Redis secret
-# -------------------------------
 echo "✅ Creating Redis secret..."
 kubectl apply -f k8s/redis-secret.yaml
 
-# -------------------------------
-# Create Redis RDB configmap from data.rdb
-# -------------------------------
-echo "✅ Creating Redis RDB configmap from data.rdb..."
+echo "✅ Creating Redis RDB configmap..."
 kubectl -n $NAMESPACE delete configmap redis-rdb --ignore-not-found
 kubectl -n $NAMESPACE create configmap redis-rdb --from-file=data.rdb=./data.rdb
 
-# -------------------------------
-# Build docker image in minikube docker
-# -------------------------------
-echo "✅ Building app docker image inside minikube docker..."
-eval $(minikube docker-env)
+echo "✅ Building app image inside Minikube..."
+eval \$(minikube docker-env)
 docker build -t $APP_IMAGE .
 
-# -------------------------------
-# Apply Redis manifests
-# -------------------------------
 echo "✅ Applying Redis manifests..."
 kubectl apply -f k8s/redis-service.yaml
 kubectl apply -f k8s/redis-statefulset.yaml
-
-echo "✅ Waiting for Redis to be ready..."
 kubectl -n $NAMESPACE rollout status statefulset redis --timeout=180s
 
-# -------------------------------
-# Apply App manifests
-# -------------------------------
 echo "✅ Applying App manifests..."
 kubectl apply -f k8s/app-service.yaml
 kubectl apply -f k8s/app-deployment.yaml
-
-echo "✅ Waiting for App to be ready..."
 kubectl -n $NAMESPACE rollout status deploy music-env --timeout=180s
 
 # -------------------------------
-# Create TLS cert
+# 9) TLS Cert + Secret
 # -------------------------------
-echo "✅ Creating self-signed TLS certificate..."
+echo "✅ Creating TLS certificate..."
 rm -rf certs
 mkdir -p certs
 chmod 755 certs
@@ -144,45 +152,37 @@ kubectl -n $NAMESPACE create secret tls music-tls \
   --key=certs/tls.key
 
 # -------------------------------
-# Apply ingress + network policy
+# 10) Ingress + NetworkPolicy
 # -------------------------------
 echo "✅ Applying ingress..."
 kubectl apply -f k8s/ingress.yaml
 
-echo "✅ Applying network policies..."
+echo "✅ Applying networkpolicy..."
 kubectl apply -f k8s/networkpolicy.yaml
 
 # -------------------------------
-# Add /etc/hosts entry for music.local
+# 11) Add /etc/hosts entry
 # -------------------------------
-MINIKUBE_IP="$(minikube ip)"
+MINIKUBE_IP=\$(minikube ip)
+echo "✅ Minikube IP: \$MINIKUBE_IP"
 
-echo "✅ Minikube IP: $MINIKUBE_IP"
-echo "✅ Adding entry into /etc/hosts for $HOSTNAME ..."
-
-if getent hosts "$HOSTNAME" >/dev/null 2>&1; then
-  echo "✅ $HOSTNAME already exists in /etc/hosts"
-else
-  echo "$MINIKUBE_IP $HOSTNAME" | sudo tee -a /etc/hosts >/dev/null
-  echo "✅ Added: $MINIKUBE_IP $HOSTNAME"
+if ! getent hosts $HOSTNAME >/dev/null 2>&1; then
+  echo "✅ Adding /etc/hosts entry..."
+  echo "\$MINIKUBE_IP $HOSTNAME" | sudo tee -a /etc/hosts >/dev/null
 fi
 
-echo "✅ Verifying DNS resolution..."
-getent hosts "$HOSTNAME" || true
-
-echo "✅ Pinging hostname..."
-ping -c 2 "$HOSTNAME" || true
+echo "✅ DNS check:"
+getent hosts $HOSTNAME || true
 
 # -------------------------------
-# Final test
+# 12) Final Test
 # -------------------------------
 echo ""
-echo "✅ Deployment complete!"
-echo ""
-echo "➡️ Test command:"
+echo "✅ DEPLOYMENT DONE ✅"
+echo "➡️ Test:"
 echo "curl -k https://$HOSTNAME/api/v1/music-albums?key=100"
 echo ""
 
-echo "✅ Running curl test now..."
 curl -k "https://$HOSTNAME/api/v1/music-albums?key=100" || true
-echo ""
+
+EOF
